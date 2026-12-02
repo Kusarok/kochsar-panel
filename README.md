@@ -12,6 +12,8 @@ house goes through the tunnel without being configured one by one. It gives you 
 v2rayNG — paste a subscription, test the servers, tap the fastest one — except it runs on the router and covers
 the whole network. It is a lightweight replacement for Passwall2: the same job, a fraction of the moving parts.
 
+See the [changelog](CHANGELOG.md) for source updates, Xray-core compatibility fixes and validation results.
+
 <p align="center">
   <img src="docs/screenshot.jpg" alt="The kochsar panel: mode switch, power button and connection timer" width="420">
 </p>
@@ -162,9 +164,11 @@ TARGET=aarch64-unknown-linux-musl ./scripts/release.sh
 project is developed from a Windows workstation. Point it at your own host with `BUILDER=your-linux-host`, or
 run `cargo build` directly if you are already on Linux.
 
-Run the test suite with `cargo test` — 140 unit tests covering link parsing, subscription merge semantics,
+Run the test suite with `cargo test` — 228 unit tests covering link parsing, subscription merge semantics,
 config generation, the nftables ruleset, settings validation, the failover thresholds and the supervisor
-lifecycle.
+lifecycle. The two ignored configuration exporters can be run with
+`cargo test dump_sample_configs -- --ignored --nocapture --test-threads=1`; their JSON output is intended for
+validation with the real Xray binary using `xray run -test -c CONFIG.json`.
 
 ## First-time setup
 

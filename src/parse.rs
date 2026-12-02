@@ -15,6 +15,7 @@ use crate::model::Node;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use percent_encoding::percent_decode_str;
+use std::net::IpAddr;
 
 /// Parses one share link into a [`Node`].
 ///
@@ -769,7 +770,74 @@ fn validate(node: &Node) -> Result<(), String> {
         return Err("vmess link has no id".into());
     }
 
+    // Recent cores refuse unencrypted VLESS and Trojan to public servers.
+    // Reject the offending link here, before it can invalidate the one config
+    // that carries every node. Private server exemptions match Xray's pinned
+    // requiresTransportSecurity policy; do not resolve DNS during import.
+    if node.security == "none" && requires_transport_security(&node.server) {
+        if node.protocol == "vless" && matches!(node.encryption.as_str(), "" | "none") {
+            return Err(
+                "Xray requires TLS, REALITY or VLESS encryption for a public VLESS server".into(),
+            );
+        }
+        if node.protocol == "trojan" {
+            return Err("Xray requires TLS or REALITY for a public Trojan server".into());
+        }
+    }
+
     Ok(())
+}
+
+/// Mirrors Xray 26.11.9's `requiresTransportSecurity` and built-in private
+/// domain matcher (`infra/conf/xray.go`, `common/geodata/consts.go`). In
+/// particular CGNAT, unspecified and multicast IPs are not private exemptions.
+fn requires_transport_security(server: &str) -> bool {
+    if let Ok(ip) = server.parse::<IpAddr>() {
+        // Go's net.IP predicates apply IPv4 rules to IPv4-mapped IPv6 too.
+        let ip = match ip {
+            IpAddr::V6(ip) => ip.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(ip)),
+            ip => ip,
+        };
+        return match ip {
+            IpAddr::V4(ip) => !(ip.is_private() || ip.is_loopback() || ip.is_link_local()),
+            IpAddr::V6(ip) => {
+                let first = ip.segments()[0];
+                !(ip.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80)
+            }
+        };
+    }
+
+    let domain = server.to_lowercase();
+    // Xray removes one trailing DNS root dot, rather than all trailing dots.
+    let domain = domain.strip_suffix('.').unwrap_or(&domain);
+    const PRIVATE_DOMAINS: &[&str] = &[
+        "lan",
+        "localdomain",
+        "example",
+        "invalid",
+        "localhost",
+        "test",
+        "local",
+        "home.arpa",
+        "internal",
+    ];
+    if PRIVATE_DOMAINS.iter().any(|suffix| {
+        domain == *suffix
+            || domain
+                .strip_suffix(*suffix)
+                .map(|prefix| prefix.ends_with('.'))
+                .unwrap_or(false)
+    }) {
+        return false;
+    }
+
+    // Exact match for ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$ without a regex dependency.
+    let bytes = domain.as_bytes();
+    let private_dotless = (1..=63).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-');
+    !private_dotless
 }
 
 /// Whether a string is a 32-byte WireGuard key in any form Xray accepts.
@@ -1007,7 +1075,7 @@ mod tests {
     /// refuses to start. Links in the wild set it anyway.
     #[test]
     fn a_trojan_flow_is_dropped_rather_than_passed_on() {
-        let n = parse_uri("trojan://pw@t.com:443?flow=xtls-rprx-vision#x").unwrap();
+        let n = parse_uri("trojan://pw@t.com:443?security=tls&flow=xtls-rprx-vision#x").unwrap();
         assert_eq!(n.flow, "");
     }
 
@@ -1147,6 +1215,135 @@ mod tests {
         assert_ne!(a.id, b.id);
     }
 
+    #[test]
+    fn public_plaintext_vless_and_trojan_are_refused_at_import() {
+        for uri in [
+            "vless://u@vpn.example.com:443",
+            "vless://u@8.8.8.8:443?security=none&encryption=none",
+            "vless://u@[2001:db8::1]:443?security=none&encryption=",
+            "trojan://pw@vpn.example.com:443?security=none",
+            "trojan://pw@8.8.8.8:443?security=none&encryption=other",
+        ] {
+            let error = parse_uri(uri).unwrap_err();
+            assert!(error.contains("public") && error.contains("TLS"), "{uri}: {error}");
+        }
+    }
+
+    #[test]
+    fn transport_security_or_vless_encryption_allows_public_servers() {
+        for protocol in ["vless", "trojan"] {
+            assert!(parse_uri(&format!(
+                "{protocol}://u@vpn.example.com:443?security=tls"
+            ))
+            .is_ok());
+            assert!(parse_uri(&format!(
+                "{protocol}://u@vpn.example.com:443?security=reality&pbk={PBK}"
+            ))
+            .is_ok());
+        }
+        let encryption = format!("mlkem768x25519plus.native.1rtt.{PBK}");
+        let node = parse_uri(&format!(
+            "vless://u@vpn.example.com:443?security=none&encryption={encryption}"
+        ))
+        .unwrap();
+        assert_eq!(node.security, "none");
+        assert_eq!(node.encryption, encryption, "preserve encryption parameters");
+    }
+
+    #[test]
+    fn private_plaintext_server_exemptions_match_xray() {
+        for server in [
+            "10.0.0.1",
+            "10.255.255.255",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "127.0.0.1",
+            "127.255.255.254",
+            "169.254.1.1",
+            "::1",
+            "fc00::1",
+            "fdff::1",
+            "fe80::1",
+            "febf::1",
+            "::ffff:192.168.1.1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.1.1",
+            "r",
+            "router",
+            "router-9",
+            "lan",
+            "router.lan",
+            "router.localdomain",
+            "vpn.example",
+            "vpn.invalid",
+            "localhost",
+            "vpn.localhost",
+            "vpn.test",
+            "PRINTER.LOCAL.",
+            "vpn.home.arpa",
+            "vpn.internal",
+        ] {
+            assert!(!requires_transport_security(server), "{server}");
+            let host = if server.contains(':') { format!("[{server}]") } else { server.into() };
+            for protocol in ["vless", "trojan"] {
+                let uri = format!("{protocol}://u@{host}:443?security=none");
+                assert!(parse_uri(&uri).is_ok(), "private link should import: {uri}");
+            }
+        }
+    }
+
+    #[test]
+    fn public_and_malformed_hosts_do_not_gain_private_exemptions() {
+        for server in [
+            "9.255.255.255",
+            "11.0.0.1",
+            "172.15.255.255",
+            "172.32.0.1",
+            "192.167.1.1",
+            "192.169.1.1",
+            "169.253.1.1",
+            "169.255.1.1",
+            "100.64.0.1",
+            "198.18.0.1",
+            "0.0.0.0",
+            "239.0.0.1",
+            "::",
+            "2001:db8::1",
+            "fe7f::1",
+            "fec0::1",
+            "ff02::1",
+            "::ffff:8.8.8.8",
+            "::192.168.1.1",
+            "vpn.example.com",
+            "router.lan.example.com",
+            "router.home.arpa.example.com",
+            "router.lan..",
+            "123",
+            "1router",
+            "router-",
+            "-router",
+            "router_name",
+            "",
+        ] {
+            assert!(requires_transport_security(server), "{server:?}");
+        }
+        assert!(!requires_transport_security(&"a".repeat(63)));
+        assert!(requires_transport_security(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn subscription_keeps_valid_nodes_when_a_public_plaintext_link_is_refused() {
+        let body = "vless://u@vpn.example.com:443?security=none#bad\n\
+                    vless://u@vpn.example.com:443?security=tls#tls\n\
+                    vless://u@192.168.1.1:443#private";
+        let result = parse_subscription(body);
+        assert_eq!(result.nodes.len(), 2);
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(result.errors[0].0, 1);
+        assert!(result.errors[0].1.contains("public VLESS"));
+    }
+
     /// One config carries every node, so a link Xray refuses does not fail
     /// alone -- it stops the core and takes the whole server list with it.
     /// Catching these at import turns that into one visible error on one line.
@@ -1220,7 +1417,7 @@ mod tests {
     #[test]
     fn only_the_three_flows_xray_accepts_are_allowed() {
         for f in ["xtls-rprx-vision", "xtls-rprx-vision-udp443"] {
-            assert!(parse_uri(&format!("vless://u@e.com:443?flow={f}#n")).is_ok(), "{f}");
+            assert!(parse_uri(&format!("vless://u@e.com:443?security=tls&flow={f}#n")).is_ok(), "{f}");
         }
         // xtls-rprx-direct and friends were removed years ago but still appear.
         let e = parse_uri("vless://u@e.com:443?flow=xtls-rprx-direct#n").unwrap_err();
@@ -1229,7 +1426,7 @@ mod tests {
 
     #[test]
     fn an_unknown_xhttp_mode_is_caught() {
-        assert!(parse_uri("vless://u@e.com:443?type=xhttp&mode=stream-one#n").is_ok());
+        assert!(parse_uri("vless://u@e.com:443?security=tls&type=xhttp&mode=stream-one#n").is_ok());
         let e = parse_uri("vless://u@e.com:443?type=xhttp&mode=turbo#n").unwrap_err();
         assert!(e.contains("xhttp mode"), "{e}");
     }
@@ -1238,9 +1435,9 @@ mod tests {
     /// would mean every downstream match had to remember it.
     #[test]
     fn transport_aliases_are_normalised_at_the_door() {
-        assert_eq!(parse_uri("vless://u@e.com:443?type=raw#n").unwrap().network, "tcp");
+        assert_eq!(parse_uri("vless://u@e.com:443?security=tls&type=raw#n").unwrap().network, "tcp");
         assert_eq!(
-            parse_uri("vless://u@e.com:443?type=splithttp#n").unwrap().network,
+            parse_uri("vless://u@e.com:443?security=tls&type=splithttp#n").unwrap().network,
             "xhttp"
         );
     }
@@ -1262,11 +1459,11 @@ mod tests {
     fn every_spelling_of_allow_insecure_is_understood() {
         for q in ["allowInsecure=1", "insecure=true", "allow_insecure=1"] {
             assert!(
-                parse_uri(&format!("vless://u@e.com:443?{q}#n")).unwrap().allow_insecure,
+                parse_uri(&format!("vless://u@e.com:443?security=tls&{q}#n")).unwrap().allow_insecure,
                 "{q}"
             );
         }
-        assert!(!parse_uri("vless://u@e.com:443?insecure=0#n").unwrap().allow_insecure);
+        assert!(!parse_uri("vless://u@e.com:443?security=tls&insecure=0#n").unwrap().allow_insecure);
     }
 
     #[test]
@@ -1281,7 +1478,7 @@ mod tests {
 
     #[test]
     fn handles_ipv6_literal() {
-        let n = parse_uri("vless://aaaa@[2001:db8::1]:443?type=tcp#v6").unwrap();
+        let n = parse_uri("vless://aaaa@[2001:db8::1]:443?type=tcp&security=tls#v6").unwrap();
         assert_eq!(n.server, "2001:db8::1");
         assert_eq!(n.port, 443);
     }
@@ -1319,7 +1516,7 @@ mod tests {
 
     #[test]
     fn decodes_base64_subscription() {
-        let plain = "vless://u@a.com:443?type=tcp#A\nvless://u@b.com:443?type=tcp#B";
+        let plain = "vless://u@a.com:443?type=tcp&security=tls#A\nvless://u@b.com:443?type=tcp&security=tls#B";
         let encoded = STANDARD.encode(plain);
         let r = parse_subscription(&encoded);
         assert_eq!(r.nodes.len(), 2);
@@ -1328,7 +1525,7 @@ mod tests {
 
     #[test]
     fn decodes_wrapped_urlsafe_subscription() {
-        let plain = "vless://u@a.com:443?type=tcp#A";
+        let plain = "vless://u@a.com:443?type=tcp&security=tls#A";
         let encoded = URL_SAFE_NO_PAD.encode(plain);
         let wrapped = format!("{}\n{}", &encoded[..8], &encoded[8..]);
         assert_eq!(parse_subscription(&wrapped).nodes.len(), 1);
@@ -1336,7 +1533,7 @@ mod tests {
 
     #[test]
     fn plain_subscription_reports_unsupported_and_bad_lines() {
-        let body = "vless://u@a.com:443#ok\n\
+        let body = "vless://u@a.com:443?security=tls#ok\n\
                     trojan://pw@b.com:443#also-ok\n\
                     tuic://pw@c.com:443#no-xray-support\n\
                     # a comment\n\

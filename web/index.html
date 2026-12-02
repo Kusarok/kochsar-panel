@@ -631,7 +631,8 @@ const I18N = {
     bindLan:"The whole LAN", bindLocal:"This router only", xrayBin:"Xray binary",
     about:"About",
     repoHint:"Source code, releases and issues", mailHint:"Feedback and questions",
-    socksAt:"SOCKS5 proxy", httpAt:"HTTP proxy", state:"State file", version:"Version",
+    socksAt:"SOCKS5 proxy", httpAt:"HTTP proxy", state:"State file", version:"Application version",
+    coreVersion:"Xray core version", coreUnavailable:"Unavailable", coreWarnings:"Core compatibility notices",
     untested:"—", failed:"down",
     retestOne:"Tap to measure this server again", retestFailed:"This server did not answer",
     savedNotStarted:"Saved, but it would not start:",
@@ -702,7 +703,8 @@ const I18N = {
     bindLan:"کل شبکهٔ محلی", bindLocal:"فقط خود روتر", xrayBin:"مسیر باینری Xray",
     about:"درباره",
     repoHint:"سورس‌کد، نسخه‌ها و گزارش مشکل", mailHint:"بازخورد و پرسش",
-    socksAt:"پراکسی SOCKS5", httpAt:"پراکسی HTTP", state:"فایل تنظیمات", version:"نسخه",
+    socksAt:"پراکسی SOCKS5", httpAt:"پراکسی HTTP", state:"فایل تنظیمات", version:"نسخهٔ برنامه",
+    coreVersion:"نسخهٔ هستهٔ Xray", coreUnavailable:"نامشخص", coreWarnings:"نکته‌های سازگاری هسته",
     untested:"—", failed:"قطع",
     retestOne:"برای سنجش دوبارهٔ همین سرور بزنید", retestFailed:"این سرور پاسخ نداد",
     savedNotStarted:"ذخیره شد ولی اجرا نشد:",
@@ -1106,6 +1108,12 @@ function renderSettings() {
   kv(t("httpAt"), host + ":" + s.http_port);
   kv(t("state"), st_path());
   kv(t("version"), "kochsar " + (state.status.version || "?"));
+  kv(t("coreVersion"), state.status.core_version || t("coreUnavailable"));
+  const warnings = Array.isArray(state.status.warnings) ? state.status.warnings : [];
+  if (warnings.length) {
+    box.appendChild(el("div", "note", t("coreWarnings")));
+    for (const warning of warnings) box.appendChild(el("div", "note", warning));
+  }
 }
 function st_path() { return state.status.config_path.replace(/\/config\.json$/, ""); }
 

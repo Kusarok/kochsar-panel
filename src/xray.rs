@@ -117,13 +117,15 @@ pub fn build_config(state: &State) -> Option<Value> {
         }));
     }
 
+    let mut direct_sockopt = sockopt_mark(s.transparent);
+    direct_sockopt["domainStrategy"] = json!("UseIP");
     let mut outbounds = vec![
         build_outbound(node, s.transparent),
         json!({
             "tag": "direct",
             "protocol": "freedom",
-            "settings": { "domainStrategy": "UseIP" },
-            "streamSettings": { "sockopt": sockopt_mark(s.transparent) }
+            "settings": {},
+            "streamSettings": { "sockopt": direct_sockopt }
         }),
         json!({ "tag": "block", "protocol": "blackhole", "settings": {} }),
     ];
@@ -431,30 +433,35 @@ fn build_stream(node: &Node) -> Value {
         if !node.pinned_peer_cert_sha256.is_empty() {
             t.insert(
                 "pinnedPeerCertSha256".into(),
-                json!(csv(&node.pinned_peer_cert_sha256)),
+                json!(csv(&node.pinned_peer_cert_sha256).join(",")),
             );
         }
         s.insert("tlsSettings".into(), Value::Object(t));
 
-        // Obfuscation and port hopping are not settings of the transport; Xray
-        // puts both under finalmask, and the deprecated in-transport spellings
-        // are ignored with only a warning.
-        let mut mask = Map::new();
+        // Both are UDP masks. The old quicParams.udpHop field is silently
+        // ignored by newer Xray versions, so a successful config test alone
+        // cannot tell us whether hopping is configured correctly.
+        let mut udp_masks = Vec::new();
         if node.obfs == "salamander" && !node.obfs_password.is_empty() {
-            mask.insert(
-                "udp".into(),
-                json!([{ "type": "salamander",
-                         "settings": { "password": node.obfs_password } }]),
-            );
+            udp_masks.push(json!({
+                "type": "salamander",
+                "settings": { "password": node.obfs_password }
+            }));
         }
         if !node.port_hopping.is_empty() {
-            mask.insert(
-                "quicParams".into(),
-                json!({ "udpHop": { "ports": node.port_hopping, "interval": "30" } }),
-            );
+            // Xray reverses the mask list before building its dialer. The
+            // dial-owning udphop mask must therefore be last in the JSON.
+            udp_masks.push(json!({
+                "type": "udphop",
+                "settings": {
+                    "mode": "intervalLocal,intervalRemote",
+                    "interval": 30,
+                    "remotePorts": node.port_hopping
+                }
+            }));
         }
-        if !mask.is_empty() {
-            s.insert("finalmask".into(), Value::Object(mask));
+        if !udp_masks.is_empty() {
+            s.insert("finalmask".into(), json!({ "udp": udp_masks }));
         }
         return Value::Object(s);
     }
@@ -496,13 +503,13 @@ fn build_stream(node: &Node) -> Value {
             if !node.verify_peer_cert_by_name.is_empty() {
                 t.insert(
                     "verifyPeerCertByName".into(),
-                    json!(csv(&node.verify_peer_cert_by_name)),
+                    json!(csv(&node.verify_peer_cert_by_name).join(",")),
                 );
             }
             if !node.pinned_peer_cert_sha256.is_empty() {
                 t.insert(
                     "pinnedPeerCertSha256".into(),
-                    json!(csv(&node.pinned_peer_cert_sha256)),
+                    json!(csv(&node.pinned_peer_cert_sha256).join(",")),
                 );
             }
             if !node.ech_config_list.is_empty() {
@@ -759,6 +766,8 @@ pub struct Supervisor {
     /// Serialized config the running process was started with, so an `apply`
     /// that changes nothing does not restart it.
     applied: Option<Vec<u8>>,
+    /// Safe summaries from the last successful config validation.
+    warnings: Vec<String>,
 }
 
 impl Supervisor {
@@ -771,7 +780,14 @@ impl Supervisor {
             running_node: String::new(),
             log_rotated_at: Instant::now(),
             applied: None,
+            warnings: Vec::new(),
         }
+    }
+
+    /// Configuration warnings contain only bounded, predefined messages, never
+    /// raw core output, node names, credentials or subscription URLs.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// Empties the log once it is too big or too old.
@@ -831,6 +847,7 @@ impl Supervisor {
         let Some(config) = build_config(state) else {
             self.stop();
             self.last_error.clear();
+            self.warnings.clear();
             return Ok(());
         };
 
@@ -872,15 +889,19 @@ impl Supervisor {
         debug_assert_eq!(staged.extension().and_then(|e| e.to_str()), Some("json"));
         write_atomic(&staged, &body).map_err(|e| format!("cannot write config: {e}"))?;
 
-        if let Err(e) = test_config(bin, &staged) {
-            let _ = fs::remove_file(&staged);
-            self.last_error = e.clone();
-            return Err(e); // the previous instance is untouched and still running
-        }
+        let warnings = match test_config_with_warnings(bin, &staged) {
+            Ok(warnings) => warnings,
+            Err(e) => {
+                let _ = fs::remove_file(&staged);
+                self.last_error = e.clone();
+                return Err(e); // the previous instance is untouched and still running
+            }
+        };
 
         fs::rename(&staged, &self.paths.config)
             .map_err(|e| format!("cannot install config: {e}"))?;
         self.applied = Some(body);
+        self.warnings = warnings;
 
         self.stop();
 
@@ -1062,6 +1083,10 @@ impl Drop for Supervisor {
 /// (`xray run -test`, `sing-box check`, `mihomo -t`). It costs about a second
 /// and it is what lets a rejected config leave the running tunnel alone.
 pub fn test_config(bin: &str, config: &Path) -> Result<(), String> {
+    test_config_with_warnings(bin, config).map(|_| ())
+}
+
+fn test_config_with_warnings(bin: &str, config: &Path) -> Result<Vec<String>, String> {
     let out = Command::new(bin)
         .arg("run")
         .arg("-test")
@@ -1071,21 +1096,50 @@ pub fn test_config(bin: &str, config: &Path) -> Result<(), String> {
         .output()
         .map_err(|e| format!("cannot run xray: {e}"))?;
 
-    if out.status.success() {
-        return Ok(());
-    }
-    // Xray prints the reason to stdout, not stderr.
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    if out.status.success() {
+        return Ok(config_warnings(&text));
+    }
+    // Xray prints the reason to stdout, not stderr.
     let detail = last_error_line(&text);
     Err(if detail.is_empty() {
         "xray rejected the generated config".into()
     } else {
         detail
     })
+}
+
+/// Do not forward arbitrary warning text to the panel: core diagnostics can
+/// contain configuration values. Recognize features and return static messages
+/// instead, with one generic summary for all other warning lines.
+fn config_warnings(output: &str) -> Vec<String> {
+    const LIMIT: usize = 8;
+    const KNOWN: &[(&str, &str)] = &[
+        ("freedom.domainStrategy", "Freedom DNS strategy uses a deprecated field; use sockopt.domainStrategy."),
+        ("Shadowsocks", "Xray recommends migrating Shadowsocks servers to VLESS Encryption; Shadowsocks remains supported."),
+        ("VMess", "Xray recommends migrating VMess servers to VLESS Encryption; VMess remains supported."),
+        ("gRPC transport", "Xray recommends XHTTP instead of gRPC; gRPC remains supported."),
+        ("WebSocket transport", "Xray recommends XHTTP instead of WebSocket; WebSocket remains supported."),
+        ("HTTPUpgrade transport", "Xray recommends XHTTP instead of HTTPUpgrade; HTTPUpgrade remains supported."),
+    ];
+    let mut warnings: Vec<String> = Vec::new();
+    for line in output.lines().filter(|line| line.contains("[Warning]")) {
+        let message = KNOWN.iter()
+            .find(|(feature, _)| line.contains(*feature) && line.contains("deprecated"))
+            .map(|(_, message)| *message)
+            .unwrap_or("Xray reported an additional configuration warning.");
+        if !warnings.iter().any(|warning| warning == message) {
+            warnings.push(message.to_string());
+            if warnings.len() == LIMIT {
+                break;
+            }
+        }
+    }
+    warnings
 }
 
 /// Caps the child's address space, so a runaway allocation fails in Xray
@@ -1285,7 +1339,7 @@ mod tests {
 
     #[test]
     fn grpc_multi_mode_is_derived_from_mode() {
-        let s = state_with("vless://uu@ex.com:443?type=grpc&serviceName=svc&mode=multi#n");
+        let s = state_with("vless://uu@ex.com:443?type=grpc&serviceName=svc&mode=multi&security=tls#n");
         let st = &build_config(&s).unwrap()["outbounds"][0]["streamSettings"];
         assert_eq!(st["grpcSettings"]["serviceName"], "svc");
         assert_eq!(st["grpcSettings"]["multiMode"], true);
@@ -1293,7 +1347,7 @@ mod tests {
 
     #[test]
     fn private_ranges_route_direct() {
-        let s = state_with("vless://uu@ex.com:443?type=tcp#n");
+        let s = state_with("vless://uu@ex.com:443?type=tcp&security=tls#n");
         let cfg = build_config(&s).unwrap();
         let rule = &cfg["routing"]["rules"][0];
         assert_eq!(rule["outboundTag"], "direct");
@@ -1302,8 +1356,24 @@ mod tests {
     }
 
     #[test]
+    fn direct_dns_strategy_uses_sockopt_without_losing_the_bypass_mark() {
+        for transparent in [false, true] {
+            let mut s = state_with("vless://u@a.com:443?security=tls#n");
+            s.settings.transparent = transparent;
+            let cfg = build_config(&s).unwrap();
+            let direct = &cfg["outbounds"][1];
+            assert!(direct["settings"].get("domainStrategy").is_none());
+            assert_eq!(direct["streamSettings"]["sockopt"]["domainStrategy"], "UseIP");
+            assert_eq!(
+                direct["streamSettings"]["sockopt"].get("mark"),
+                transparent.then(|| json!(crate::tproxy::XRAY_MARK)).as_ref()
+            );
+        }
+    }
+
+    #[test]
     fn transparent_mode_is_off_by_default() {
-        let s = state_with("vless://uu@ex.com:443?type=tcp#n");
+        let s = state_with("vless://uu@ex.com:443?type=tcp&security=tls#n");
         let cfg = build_config(&s).unwrap();
         let tags: Vec<&str> = cfg["inbounds"]
             .as_array()
@@ -1316,7 +1386,7 @@ mod tests {
 
     #[test]
     fn transparent_mode_adds_the_tproxy_inbound() {
-        let mut s = state_with("vless://uu@ex.com:443?type=tcp#n");
+        let mut s = state_with("vless://uu@ex.com:443?type=tcp&security=tls#n");
         s.settings.transparent = true;
         s.settings.tproxy_port = 12345;
         let cfg = build_config(&s).unwrap();
@@ -1377,7 +1447,7 @@ mod tests {
     #[test]
     fn tcp_with_an_http_header_gets_one() {
         let s = state_with(
-            "vless://uu@ex.com:443?type=tcp&headerType=http&host=play.google.com&path=%2F#n",
+            "vless://uu@ex.com:443?type=tcp&headerType=http&host=play.google.com&path=%2F&security=tls#n",
         );
         let h = &build_config(&s).unwrap()["outbounds"][0]["streamSettings"]["tcpSettings"]["header"];
         assert_eq!(h["type"], "http");
@@ -1391,7 +1461,7 @@ mod tests {
     /// is valid, starts cleanly, and still cannot connect.
     #[test]
     fn the_host_header_is_never_left_to_xrays_default() {
-        let s = state_with("vless://uu@ex.com:443?type=tcp&headerType=http&host=cdn.test#n");
+        let s = state_with("vless://uu@ex.com:443?type=tcp&headerType=http&host=cdn.test&security=tls#n");
         let h = &build_config(&s).unwrap()["outbounds"][0]["streamSettings"]["tcpSettings"]["header"];
         let headers = &h["request"]["headers"];
         assert!(headers.is_object(), "headers must be written, not defaulted");
@@ -1404,7 +1474,7 @@ mod tests {
     /// plausible one, so fall back to the address rather than to Xray's.
     #[test]
     fn a_missing_host_falls_back_to_the_server_address() {
-        let s = state_with("vless://uu@ex.com:443?type=tcp&headerType=http#n");
+        let s = state_with("vless://uu@ex.com:443?type=tcp&headerType=http&security=tls#n");
         let h = &build_config(&s).unwrap()["outbounds"][0]["streamSettings"]["tcpSettings"]["header"];
         assert_eq!(h["request"]["headers"]["Host"][0], "ex.com");
     }
@@ -1413,7 +1483,7 @@ mod tests {
     #[test]
     fn comma_separated_hosts_and_paths_become_arrays() {
         let s = state_with(
-            "vless://uu@ex.com:443?type=tcp&headerType=http&host=a.com,b.com&path=/x,/y#n",
+            "vless://uu@ex.com:443?type=tcp&headerType=http&host=a.com,b.com&path=/x,/y&security=tls#n",
         );
         let r = &build_config(&s).unwrap()["outbounds"][0]["streamSettings"]["tcpSettings"]["header"]
             ["request"];
@@ -1428,8 +1498,8 @@ mod tests {
     #[test]
     fn tcp_without_the_disguise_gets_no_settings_block() {
         for uri in [
-            "vless://uu@ex.com:443?type=tcp#n",
-            "vless://uu@ex.com:443?type=tcp&headerType=none#n",
+            "vless://uu@ex.com:443?type=tcp&security=tls#n",
+            "vless://uu@ex.com:443?type=tcp&headerType=none&security=tls#n",
         ] {
             let cfg = build_config(&state_with(uri)).unwrap();
             assert!(
@@ -1443,7 +1513,7 @@ mod tests {
     /// wsSettings and must not grow a second copy here.
     #[test]
     fn the_http_disguise_is_not_applied_to_other_transports() {
-        let s = state_with("vless://uu@ex.com:443?type=ws&headerType=http&host=a.com#n");
+        let s = state_with("vless://uu@ex.com:443?type=ws&headerType=http&host=a.com&security=tls#n");
         let st = &build_config(&s).unwrap()["outbounds"][0]["streamSettings"];
         assert!(st.get("tcpSettings").is_none());
         assert_eq!(st["wsSettings"]["host"], "a.com");
@@ -1471,13 +1541,16 @@ mod tests {
     /// What Xray offers instead. Both still verify the certificate chain, so
     /// neither is a way back to trusting anything that answers.
     #[test]
-    fn the_sanctioned_replacements_are_emitted_as_arrays() {
-        let s = state_with(
-            "vless://uu@ex.com:443?type=ws&security=tls&vcn=a.com,%20b.com&pcs=AA,BB&ech=cfg#n",
-        );
+    fn certificate_constraints_are_csv_strings_not_json_arrays() {
+        let pins = format!("{},{}", "AA".repeat(32), "BB".repeat(32));
+        let s = state_with(&format!(
+            "vless://uu@ex.com:443?type=ws&security=tls&vcn=a.com,%20b.com&pcs={pins}&ech=cfg#n"
+        ));
         let t = &build_config(&s).unwrap()["outbounds"][0]["streamSettings"]["tlsSettings"];
-        assert_eq!(t["verifyPeerCertByName"][1], "b.com", "whitespace trimmed");
-        assert_eq!(t["pinnedPeerCertSha256"].as_array().unwrap().len(), 2);
+        assert_eq!(t["verifyPeerCertByName"], "a.com,b.com", "whitespace trimmed");
+        assert_eq!(t["pinnedPeerCertSha256"], pins);
+        assert!(t["verifyPeerCertByName"].is_string());
+        assert!(t["pinnedPeerCertSha256"].is_string());
         assert_eq!(t["echConfigList"], "cfg");
     }
 
@@ -1537,7 +1610,7 @@ mod tests {
     #[test]
     fn every_protocol_stays_on_the_policy_level_we_define() {
         for uri in [
-            "vless://u@a.com:443#v",
+            "vless://u@a.com:443?security=tls#v",
             "trojan://pw@a.com:443#t",
             "ss://aes-256-gcm:pw@a.com:8388#s",
         ] {
@@ -1549,7 +1622,7 @@ mod tests {
 
     #[test]
     fn arm_buffer_is_explicit_and_small() {
-        let s = state_with("vless://u@a.com:443#v");
+        let s = state_with("vless://u@a.com:443?security=tls#v");
         let config = build_config(&s).unwrap();
         assert_eq!(config["policy"]["levels"]["0"]["bufferSize"], 4);
     }
@@ -1570,9 +1643,8 @@ mod tests {
         assert_eq!(st["tlsSettings"]["alpn"][0], "h3");
     }
 
-    /// Obfuscation and port hopping moved under finalmask; the older
-    /// in-transport spellings are ignored with only a warning, which would
-    /// look like they worked.
+    /// Xray silently ignores the old quicParams.udpHop field. The new
+    /// dial-owning mask has to follow salamander in the JSON mask array.
     #[test]
     fn hysteria2_obfuscation_and_port_hopping_go_under_finalmask() {
         let s = state_with(
@@ -1581,7 +1653,28 @@ mod tests {
         let m = &build_config(&s).unwrap()["outbounds"][0]["streamSettings"]["finalmask"];
         assert_eq!(m["udp"][0]["type"], "salamander");
         assert_eq!(m["udp"][0]["settings"]["password"], "sp");
-        assert_eq!(m["quicParams"]["udpHop"]["ports"], "20000-50000");
+        assert_eq!(m["udp"].as_array().unwrap().len(), 2);
+        assert_eq!(m["udp"][1]["type"], "udphop");
+        assert_eq!(m["udp"][1]["settings"]["mode"], "intervalLocal,intervalRemote");
+        assert_eq!(m["udp"][1]["settings"]["interval"], 30);
+        assert_eq!(m["udp"][1]["settings"]["remotePorts"], "20000-50000");
+        assert!(m.get("quicParams").is_none());
+    }
+
+    #[test]
+    fn hysteria2_hopping_and_pins_also_reach_the_probe_config() {
+        let pin = "ab".repeat(32);
+        let s = state_with(&format!(
+            "hysteria2://pw@hy.com:443?sni=hy.com&mport=20000-50000&pinSHA256={pin}#H"
+        ));
+        let live = build_config(&s).unwrap();
+        let probe = probe_outbound(&s.nodes[0], "probe", true);
+        for stream in [&live["outbounds"][0]["streamSettings"], &probe["streamSettings"]] {
+            assert_eq!(stream["tlsSettings"]["pinnedPeerCertSha256"], pin);
+            assert_eq!(stream["finalmask"]["udp"][0]["type"], "udphop");
+            assert_eq!(stream["finalmask"]["udp"].as_array().unwrap().len(), 1);
+            assert!(stream["finalmask"].get("quicParams").is_none());
+        }
     }
 
     /// The one that matters on a router. Running as root, Xray would otherwise
@@ -1655,12 +1748,12 @@ mod tests {
     #[test]
     fn xhttp_extra_is_embedded_when_it_is_really_json() {
         let s = state_with(
-            "vless://u@a.com:443?type=xhttp&extra=%7B%22xmux%22%3A%7B%22maxConcurrency%22%3A%228-16%22%7D%7D#n",
+            "vless://u@a.com:443?type=xhttp&extra=%7B%22xmux%22%3A%7B%22maxConcurrency%22%3A%228-16%22%7D%7D&security=tls#n",
         );
         let x = &build_config(&s).unwrap()["outbounds"][0]["streamSettings"]["xhttpSettings"];
         assert_eq!(x["extra"]["xmux"]["maxConcurrency"], "8-16");
 
-        let s = state_with("vless://u@a.com:443?type=xhttp&extra=not-json#n");
+        let s = state_with("vless://u@a.com:443?type=xhttp&extra=not-json&security=tls#n");
         let x = &build_config(&s).unwrap()["outbounds"][0]["streamSettings"]["xhttpSettings"];
         assert!(x.get("extra").is_none());
     }
@@ -1681,14 +1774,21 @@ mod tests {
     #[ignore]
     fn dump_sample_configs() {
         let k = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let pin = "ab".repeat(32);
+        let tls_pcs = format!("vless://u@a.com:443?security=tls&sni=a.com&pcs={pin}#n");
+        let hy_pcs = format!("hysteria2://pw@hy.com:443?sni=hy.com&pinSHA256={pin}#n");
         for (name, uri) in [
             ("vless-reality", "vless://u@a.com:443?type=tcp&security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=ab12&sni=www.apple.com&flow=xtls-rprx-vision#n"),
-            ("vless-tcp-http", "vless://u@a.com:80?type=tcp&headerType=http&host=play.google.com&path=%2F#n"),
+            ("vless-tcp-http", "vless://u@192.168.1.2:80?type=tcp&headerType=http&host=play.google.com&path=%2F#n"),
             ("trojan-ws", "trojan://pw@t.com:443?type=ws&security=tls&path=%2Ftj&host=t.com#n"),
             ("ss-aead", "ss://aes-256-gcm:pw@s.com:8388#n"),
             ("ss-2022", "ss://2022-blake3-aes-256-gcm:OGNlZmE3YmE2NGJkZWYxYmE2NGJkZWYxYmE2NGJkZWY=@s.com:443#n"),
             ("vmess-ws", "vmess://u@v.com:443?type=ws&security=tls&host=v.com&path=%2Fws#n"),
             ("hysteria2", "hysteria2://pw@hy.com:443?sni=hy.com&obfs=salamander&obfs-password=sp&mport=20000-50000#n"),
+            ("hysteria2-hopping", "hysteria2://pw@hy.com:443?sni=hy.com&mport=20000-50000#n"),
+            ("hysteria2-pcs", hy_pcs.as_str()),
+            ("tls-pcs", tls_pcs.as_str()),
+            ("tls-vcn", "vless://u@a.com:443?security=tls&sni=a.com&vcn=a.com,b.com#n"),
             ("socks", "socks://alice:s3cret@1.2.3.4:1080#n"),
             ("grpc", "vless://u@a.com:443?type=grpc&security=tls&authority=g.com&serviceName=Gun&mode=multi#n"),
             ("xhttp", "vless://u@a.com:443?type=xhttp&security=tls&host=x.com&mode=stream-one#n"),
@@ -1707,21 +1807,21 @@ mod tests {
 
     #[test]
     fn no_mark_when_transparent_is_off() {
-        let s = state_with("vless://uu@ex.com:443?type=tcp#n");
+        let s = state_with("vless://uu@ex.com:443?type=tcp&security=tls#n");
         let cfg = build_config(&s).unwrap();
         assert!(cfg["outbounds"][0]["streamSettings"].get("sockopt").is_none());
     }
 
     #[test]
     fn logging_off_forces_loglevel_none() {
-        let s = state_with("vless://uu@ex.com:443?type=tcp#n");
+        let s = state_with("vless://uu@ex.com:443?type=tcp&security=tls#n");
         assert!(!s.settings.log_enabled, "logging must default to off on a router");
         assert_eq!(build_config(&s).unwrap()["log"]["loglevel"], "none");
     }
 
     #[test]
     fn logging_on_uses_the_chosen_level() {
-        let mut s = state_with("vless://uu@ex.com:443?type=tcp#n");
+        let mut s = state_with("vless://uu@ex.com:443?type=tcp&security=tls#n");
         s.settings.log_enabled = true;
         s.settings.log_level = "debug".into();
         assert_eq!(build_config(&s).unwrap()["log"]["loglevel"], "debug");
@@ -1796,7 +1896,7 @@ mod tests {
 
     #[test]
     fn transparent_mode_serves_dns_through_the_tunnel() {
-        let mut s = state_with("vless://uu@ex.com:443?type=tcp#n");
+        let mut s = state_with("vless://uu@ex.com:443?type=tcp&security=tls#n");
         s.settings.transparent = true;
         s.settings.dns_port = 5353;
         let cfg = build_config(&s).unwrap();
@@ -1820,7 +1920,7 @@ mod tests {
 
     #[test]
     fn no_dns_inbound_without_transparent_mode() {
-        let s = state_with("vless://uu@ex.com:443?type=tcp#n");
+        let s = state_with("vless://uu@ex.com:443?type=tcp&security=tls#n");
         let cfg = build_config(&s).unwrap();
         assert!(!cfg["inbounds"].as_array().unwrap().iter().any(|i| i["tag"] == "dns-in"));
         assert!(!cfg["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "dns-out"));
@@ -1837,6 +1937,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn config_warning_summaries_are_bounded_deduplicated_and_private() {
+        let output = "Xray 26.11.9\n\
+            [Info] credentials=SECRET\n\
+            [Warning] common/errors: Shadowsocks is deprecated; password=SECRET\n\
+            [Warning] common/errors: Shadowsocks is deprecated; uuid=SECRET\n\
+            [Warning] unexpected diagnostic https://subscription.example/SECRET\n\
+            {\"uuid\":\"SECRET\"}\n";
+        let warnings = config_warnings(output);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("Shadowsocks remains supported"));
+        assert_eq!(warnings[1], "Xray reported an additional configuration warning.");
+        assert!(warnings.iter().all(|warning| warning.len() <= 160));
+        assert!(!warnings.join(" ").contains("SECRET"));
+        assert!(!warnings.join(" ").contains("subscription.example"));
+        assert!(config_warnings("[Info] Shadowsocks is deprecated\n").is_empty());
+    }
+
     #[cfg(unix)]
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("xrayop-{name}-{}", std::process::id()));
@@ -1850,7 +1968,7 @@ mod tests {
     #[test]
     fn a_core_that_exits_immediately_is_a_failed_start() {
         let dir = scratch("settle-fail");
-        let mut s = state_with("vless://uu@ex.com:443?type=tcp#n");
+        let mut s = state_with("vless://uu@ex.com:443?type=tcp&security=tls#n");
         s.settings.xray_bin = "/bin/false".into();
 
         let mut sup = Supervisor::new(Paths::new(&dir));
@@ -1884,13 +2002,16 @@ mod tests {
                esac\n\
              done\n\
              [ \"$cfg\" = 1 ] || { echo 'Failed to get format'; exit 23; }\n\
-             [ \"$test_mode\" = 1 ] && exit 0\n\
+             if [ \"$test_mode\" = 1 ]; then\n\
+               echo '[Warning] common/errors: Shadowsocks is deprecated; password=SECRET'\n\
+               exit 0\n\
+             fi\n\
              exec sleep 30\n",
         )
         .unwrap();
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let mut s = state_with("vless://uu@ex.com:443?type=tcp#n");
+        let mut s = state_with("vless://uu@ex.com:443?type=tcp&security=tls#n");
         s.settings.xray_bin = fake.display().to_string();
 
         let mut sup = Supervisor::new(Paths::new(&dir));
@@ -1898,9 +2019,17 @@ mod tests {
         assert!(sup.is_running());
         assert_eq!(sup.running_node, s.active);
         assert!(sup.last_error.is_empty());
+        assert_eq!(sup.warnings().len(), 1);
+        assert!(sup.warnings()[0].contains("Shadowsocks remains supported"));
+        assert!(!sup.warnings()[0].contains("SECRET"));
+        sup.apply(&s).expect("an unchanged config should retain its warnings");
+        assert_eq!(sup.warnings().len(), 1);
 
         sup.stop();
         assert!(!sup.is_running());
+        s.settings.mode = "off".into();
+        sup.apply(&s).unwrap();
+        assert!(sup.warnings().is_empty());
     }
 
     /// Regression: the staging file was once `config.json.next`, whose
@@ -1915,7 +2044,7 @@ mod tests {
 
     #[test]
     fn missing_binary_is_reported_clearly() {
-        let mut s = state_with("vless://uu@ex.com:443?type=tcp#n");
+        let mut s = state_with("vless://uu@ex.com:443?type=tcp&security=tls#n");
         s.settings.xray_bin = "/definitely/not/here/xray".into();
         let dir = std::env::temp_dir().join("xrayop-missing-bin");
         let _ = fs::create_dir_all(&dir);
@@ -1925,7 +2054,7 @@ mod tests {
 
     #[test]
     fn lan_binding_follows_setting() {
-        let mut s = state_with("vless://uu@ex.com:443?type=tcp#n");
+        let mut s = state_with("vless://uu@ex.com:443?type=tcp&security=tls#n");
         s.settings.allow_lan = false;
         let cfg = build_config(&s).unwrap();
         assert_eq!(cfg["inbounds"][0]["listen"], "127.0.0.1");

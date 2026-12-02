@@ -379,6 +379,29 @@ mod tests {
     use super::*;
     use crate::parse::parse_uri;
 
+    /// Validate the real multi-node measurement config against the installed
+    /// core alongside the main-config fixtures, without starting any listeners.
+    #[test]
+    #[ignore]
+    fn dump_sample_configs() {
+        let pin = "ab".repeat(32);
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let links = [
+            "vless://u@a.com:443?security=reality&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=ab12&flow=xtls-rprx-vision".to_string(),
+            format!("vless://u@a.com:443?security=tls&sni=a.com&pcs={pin}&vcn=a.com"),
+            format!("hysteria2://pw@hy.com:443?sni=hy.com&obfs=salamander&obfs-password=sp&mport=20000-50000&pinSHA256={pin}"),
+            "vmess://u@v.com:443?type=ws&security=tls&host=v.com&path=%2Fws".to_string(),
+            "ss://aes-256-gcm:pw@s.com:8388".to_string(),
+            format!("wireguard://{key}@wg.com:2408?publickey={key}&address=172.16.0.2%2F32"),
+            "socks://alice:pw@1.2.3.4:1080".to_string(),
+        ];
+        let nodes: Vec<Node> = links.iter().map(|uri| parse_uri(uri).unwrap()).collect();
+        let ports: Vec<u16> = (0..nodes.len()).map(|i| 25450 + i as u16).collect();
+        let config = build_probe_config(&nodes, &ports, true);
+        println!("===CONFIG probe-all===");
+        println!("{}", serde_json::to_string(&config).unwrap());
+    }
+
     #[test]
     fn router_sweeps_are_serial_and_yield_between_nodes() {
         assert_eq!(WORKERS, 1);

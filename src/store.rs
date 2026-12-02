@@ -507,9 +507,9 @@ mod tests {
         App::load(dir.join("state.json"), &dir).0
     }
 
-    const A: &str = "vless://u@a.com:443?type=tcp#A";
-    const B: &str = "vless://u@b.com:443?type=tcp#B";
-    const C: &str = "vless://u@c.com:443?type=tcp#C";
+    const A: &str = "vless://u@a.com:443?type=tcp&security=tls#A";
+    const B: &str = "vless://u@b.com:443?type=tcp&security=tls#B";
+    const C: &str = "vless://u@c.com:443?type=tcp&security=tls#C";
 
     #[test]
     fn adding_a_subscription_is_idempotent() {
@@ -727,7 +727,7 @@ mod tests {
     fn nodes_are_re_derived_from_their_uri_on_load() {
         let mut state = State::default();
         let mut stale = crate::parse::parse_uri(
-            "vless://uu@ex.com:443?type=tcp&headerType=http&host=a.com#Server",
+            "vless://uu@ex.test:443?type=tcp&headerType=http&host=a.com#Server",
         )
         .unwrap();
         // What an older build would have persisted: the field did not exist.
@@ -805,9 +805,9 @@ mod tests {
     fn hostname_list_is_sorted_and_deduped() {
         let mut app = app();
         app.add_nodes_from_text(
-            "vless://u@b.example.com:443#B
-vless://u@a.example.com:443#A
-vless://u@a.example.com:444#A2",
+            "vless://u@b.example.com:443?security=tls#B
+vless://u@a.example.com:443?security=tls#A
+vless://u@a.example.com:444?security=tls#A2",
         );
         assert_eq!(app.server_hostnames(), ["a.example.com", "b.example.com"]);
     }

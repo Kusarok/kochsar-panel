@@ -21,6 +21,7 @@
 //! [`xray::Supervisor`].
 
 mod api;
+mod core_version;
 mod dnscfg;
 mod discover;
 mod dnsmasq;

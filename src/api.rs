@@ -19,10 +19,11 @@
 //! * no response ever includes a node's UUID unless the panel asked for that
 //!   node's detail.
 
+use crate::core_version;
 use crate::dnscfg;
 use crate::dnsmasq;
-use crate::net;
 use crate::latency;
+use crate::net;
 use crate::probe;
 use crate::store::{App, SubSummary};
 use crate::tproxy;
@@ -140,6 +141,10 @@ fn dispatch(app: &Arc<Mutex<App>>, mut request: Request) {
 // --- routes ---
 
 fn handle_state(app: &Arc<Mutex<App>>) -> Body {
+    let core_binary = lock(app).state.settings.xray_bin.clone();
+    // A changed executable is queried once, outside the App mutex; normal
+    // polling only reads the metadata-backed cache.
+    let detected_core_version = core_version::get(&core_binary);
     let mut app = lock(app);
     let running = app.sup.is_running();
     // Deliberately NOT calling tproxy::is_applied() here: it forks `nft`, and
@@ -149,6 +154,7 @@ fn handle_state(app: &Arc<Mutex<App>>) -> Body {
     let dns_via_tunnel = app.dns_via_tunnel;
     let health = app.health.clone();
     let switcher = app.switcher.clone();
+    let warnings = app.sup.warnings().to_vec();
     let state = &app.state;
 
     let nodes: Vec<Value> = state
@@ -209,6 +215,12 @@ fn handle_state(app: &Arc<Mutex<App>>) -> Body {
             // Cargo.toml is the only place it is written; the release tarball
             // takes its name from there too.
             "version": env!("CARGO_PKG_VERSION"),
+            "core_version": if state.settings.xray_bin == core_binary {
+                detected_core_version
+            } else {
+                None
+            },
+            "warnings": warnings,
         },
         "health": {
             "restarts": health.restarts,
